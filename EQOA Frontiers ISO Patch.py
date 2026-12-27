@@ -1008,12 +1008,16 @@ def _derive_one(job):
     else:
         cmd = [sys.executable, '-I', _BYOK_ENGINE]
     try:
-        subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=7200)
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=7200)
         if os.path.exists(outp):
             with open(outp) as fh:
                 return module, json.load(fh)
-    except Exception:
-        pass
+        # No keyset file produced -> show WHY instead of a bare "failed".
+        detail = (proc.stderr or proc.stdout or '').strip()
+        sys.stderr.write("\n[!] %s engine rc=%s\n%s\n"
+                         % (module, proc.returncode, detail[-2000:]))
+    except Exception as e:
+        sys.stderr.write("\n[!] %s engine exception: %r\n" % (module, e))
     return module, None
 
 def _derive_keysets(util_bytes, enc_map, progress=True):
@@ -1869,10 +1873,10 @@ if __name__ == '__main__':
     # same .exe with EQOA_BYOK_ENGINE=1 and runs the bundled interpreter.
     if os.environ.get('EQOA_BYOK_ENGINE') == '1':
         import runpy
-        try:
-            runpy.run_path(_BYOK_ENGINE, run_name='__main__')
-        finally:
-            sys.exit(0)
+        # Let a failure here crash with a real traceback / non-zero exit instead
+        # of being hidden by `finally: sys.exit(0)`. The parent surfaces it.
+        runpy.run_path(_BYOK_ENGINE, run_name='__main__')
+        sys.exit(0)
 
     rc = 1
     try:

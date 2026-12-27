@@ -48,13 +48,7 @@ jobs:
 
       - name: Build single-file executable
         shell: bash
-        run: |
-          pyinstaller \
-            --onefile \
-            --console \
-            --noupx \
-            --name "${BINARY_NAME}" \
-            "${SOURCE_SCRIPT}"
+        run: pyinstaller eqoa-frontiers-iso-patch.spec
 
       - name: Verify the executable runs
         shell: bash
