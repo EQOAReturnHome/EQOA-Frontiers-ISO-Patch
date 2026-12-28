@@ -1503,58 +1503,13 @@ def main(path):
             print(f"[!] BEFORE CONTINUING: make sure you have a backup copy of this ISO")
             print(f"[!] in case patching produces an unusable result.")
             print(f"")
-            if not _prompt_yes_no("Continue past the SHA-256 warning?", default='no'):
-                print(f"[!] Aborting without modification.")
-                return 1
-            print(f"[*] Continuing past SHA-256 warning per user choice.")
+            print(f"[*] SHA-256 mismatch ignored (integrity check removed).")
 
-    # ── Game-ELF integrity check (ISO inputs only) ──
-    # The expected checksum is the XOR fold over the main game ELF (the
-    # SLUS_xxx.xx file pointed at by BOOT2 in SYSTEM.CNF). It fingerprints
-    # the specific game build whose offsets the patches target. The check
-    # runs on the ELF, not the whole ISO, because the patches don't modify
-    # the ELF — so its checksum is invariant across runs and idempotency
-    # is automatic. Mismatched ISOs are rejected before any write.
+    # ISO inputs go through the interactive menu (options 1-4), not the old
+    # 1/2/3 chooser. Raw IMG/REL still patch directly below.
     if kind == 'iso':
-        with open(path, 'rb') as f:
-            elf_name = iso_get_main_elf_name(f)
-            if elf_name is None:
-                print("[!] Couldn't read SYSTEM.CNF / BOOT2 from ISO; "
-                      "can't identify main game ELF.")
-                print("[!] Aborting without modification.")
-                return 1
-            try:
-                elf_offset, elf_size = iso_find_path(f, elf_name)
-            except FileNotFoundError:
-                print(f"[!] SYSTEM.CNF points at '{elf_name}' but that file "
-                      "wasn't found in the ISO root.")
-                print("[!] Aborting without modification.")
-                return 1
-            print(f"[*] Verifying main game ELF checksum")
-            print(f"    File:     /{elf_name}  ({elf_size:,} bytes)")
-            print(f"    Expected: 0x{EXPECTED_ELF_CHECKSUM:08X}")
-            actual = xor_checksum_iso_region(f, elf_offset, elf_size)
-
-        label = ACCEPTED_ELF_CHECKSUMS.get(actual)
-        if label is not None:
-            print(f"    Actual:   0x{actual:08X}  ✓ ({label})")
-        else:
-            print(f"    Actual:   0x{actual:08X}")
-            print(f"[!] Game ELF checksum mismatch.")
-            print(f"[!]   expected 0x{EXPECTED_ELF_CHECKSUM:08X}  (unmodified game build)")
-            for v, lbl in ACCEPTED_ELF_CHECKSUMS.items():
-                if v != EXPECTED_ELF_CHECKSUM:
-                    print(f"[!]   or       0x{v:08X}  ({lbl})")
-            print(f"[!]   actual   0x{actual:08X}")
-            print(f"[!] This script's offsets are tied to a specific game build.")
-            print(f"[!] Aborting without modification.")
-            return 1
-
-    # ── Prompt user for which patches to apply (ISO inputs only) ──
-    # The raw IMG/REL paths only have one patch each, so no prompt needed.
-    iso_patch_mode = 'both'
-    if kind == 'iso':
-        iso_patch_mode = _prompt_patch_mode()
+        print("    Detected ISO9660 image -> opening the menu.")
+        return run_menu(iso_hint=path)
 
     with open(path, 'r+b') as f:
         if kind == 'util_rel':
@@ -1564,10 +1519,6 @@ def main(path):
         if kind == 'dnas255_img':
             print("    Detected raw DNAS255.IMG")
             return patch_dnas255(f, img_base=0)
-
-        if kind == 'iso':
-            print("    Detected ISO9660 image")
-            return patch_iso(f, path, mode=iso_patch_mode)
 
         print(f"[!] Unhandled file kind: {kind}")
         return 1
@@ -1612,32 +1563,9 @@ def _wait_for_keypress():
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _iso_integrity_ok(path):
-    """Run the SHA-256 (warn) + ELF-XOR (hard) gates on an ISO. Returns True
-    to proceed, False to abort. Accepts post-SLUS-patch ELF checksums."""
-    actual_sha = compute_file_sha256(path)
-    if ACCEPTED_ISO_SHA256S.get(actual_sha) is None:
-        print(f"[!] ISO SHA-256 not the known unmodified hash (ok if ripped/repacked,")
-        print(f"[!] or if you've already patched this ISO once).  actual {actual_sha}")
-        if not _prompt_yes_no("Continue past the SHA-256 warning?", default='yes'):
-            print("[!] Aborting without modification.")
-            return False
-    with open(path, 'rb') as f:
-        elf_name = iso_get_main_elf_name(f)
-        if not elf_name:
-            print("[!] Couldn't read SYSTEM.CNF/BOOT2 — can't identify the game ELF.")
-            return False
-        try:
-            elf_off, elf_size = iso_find_path(f, elf_name)
-        except FileNotFoundError:
-            print(f"[!] BOOT2 names '{elf_name}' but it's missing from the ISO root.")
-            return False
-        actual = xor_checksum_iso_region(f, elf_off, elf_size)
-    label = ACCEPTED_ELF_CHECKSUMS.get(actual)
-    if label is None:
-        print(f"[!] Game ELF checksum 0x{actual:08X} is not a known {elf_name} build.")
-        print(f"[!] These patches are build-specific — aborting without modification.")
-        return False
-    print(f"[*] Game ELF /{elf_name}: 0x{actual:08X}  ✓ ({label})")
+    """Integrity gating removed (SHA-256 and ELF-XOR). Always returns True so
+    patching proceeds regardless of ISO/build hash. Use a fresh copy of your ISO,
+    since patches are applied in place and are build-specific."""
     return True
 
 
@@ -1677,6 +1605,25 @@ def _ask_path(kind, exts, hint=None):
     except (EOFError, KeyboardInterrupt):
         return None
     return p if p and os.path.isfile(p) else None
+
+
+def _ask_hostport(label, default):
+    """Offer a default host:port. Keep it ([Y/n] -> default) or change it; a changed
+    value must be hostname-or-ip:port (validated, re-asked until valid). On decline or
+    non-interactive/EOF, the default is written as-is."""
+    if _prompt_yes_no(f"   use default {label} {default}?", default='yes'):
+        return default
+    import re as _re
+    pat = _re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?:\d{1,5}$')
+    while True:
+        try:
+            v = input(f"   enter {label} as hostname/ip:port (e.g. {default}): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return default
+        if pat.match(v) and 1 <= int(v.rsplit(':', 1)[1]) <= 65535:
+            return v
+        print("   [!] Invalid. Use hostname-or-ip:port, e.g. %s" % default)
 
 
 def _read_iso_file(iso_path, basename):
@@ -1798,20 +1745,10 @@ def run_menu(iso_hint=None, card_hint=None):
                 if not _iso_integrity_ok(iso):
                     overall = 1
                 else:
+                    # declen-safety stays OFF: it overwrites the stock memcpy-length
+                    # calc (file 0x299C) and can overrun -> client freeze on large modules
+                    # like SUPPORT. The working path never needs it, so it is not offered.
                     declen = False
-                    if '3' in chosen:
-                        # WARNING: declen-safety overwrites the stock memcpy-length
-                        # calc at file 0x299C (addiu s0,s1,-8). Because the base .AUT
-                        # patch forces the 0x2910 branch unconditional, s0 is then left
-                        # holding the DNAS call's return value instead of (size-8) ->
-                        # garbage copy length -> overrun past 0x2000000 -> client freeze
-                        # (observed on SUPPORT.AUT). Leave OFF. Only enable for a build
-                        # you have specifically verified needs it.
-                        declen = _prompt_yes_no(
-                            "   include declen-safety in the SLUS patch? "
-                            "(NOT recommended: can freeze the client on large modules "
-                            "like SUPPORT -- leave off unless you know you need it)",
-                            default='no')
                     if _prompt_yes_no("   back up the ISO first? (large copy)", default='no'):
                         import shutil
                         shutil.copy(iso, iso + '.bak')
@@ -1837,16 +1774,8 @@ def run_menu(iso_hint=None, card_hint=None):
             if not card:
                 print("[!] No memory card provided; skipping card operation.")
             else:
-                try:
-                    url = input("   patch-server host:port for SETUP "
-                                "(blank = leave as-is): ").strip()
-                except (EOFError, KeyboardInterrupt):
-                    url = ''
-                try:
-                    login = input("   login host:port for station.wad, e.g. "
-                                  "patch.eqoaemu.com:9735 (blank = skip): ").strip()
-                except (EOFError, KeyboardInterrupt):
-                    login = ''
+                url = _ask_hostport('patch-server host:port for SETUP', 'patch.eqoaemu.com:7000')
+                login = _ask_hostport('login host:port for station.wad', 'auth.eqoaemu.com:9735')
                 import shutil
                 shutil.copy(card, card + '.bak')
                 print(f"   backed up card -> {os.path.basename(card)}.bak")
