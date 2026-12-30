@@ -950,6 +950,119 @@ _BYOK_ENGINE  = os.path.join(_bundle_dir(), 'eqoa_emu_byok.py')
 _BYOK_PYDES   = os.path.join(_bundle_dir(), 'pydes_min.py')
 _KEYSET_CACHE = os.path.join(_persist_dir(), 'keysets.cache.json')
 
+# ---------------------------------------------------------------------------
+# Per-run logging. Everything printed during a run is mirrored to a single log
+# file next to the tool. The log is TRUNCATED at the start of every run, so it
+# always holds exactly the most recent run (handy for debugging key derivation,
+# since the engine's own output is captured here instead of being discarded).
+# ---------------------------------------------------------------------------
+_RUN_LOG_PATH = os.path.join(_persist_dir(), 'patch_run.log')
+_run_log_fh   = None
+_run_log_lock = None
+
+class _Tee(object):
+    """Write to several streams at once (console + log file)."""
+    def __init__(self, *streams):
+        self._streams = [s for s in streams if s is not None]
+    def write(self, data):
+        for s in self._streams:
+            try:
+                s.write(data); s.flush()
+            except Exception:
+                pass
+        return len(data)
+    def flush(self):
+        for s in self._streams:
+            try:
+                s.flush()
+            except Exception:
+                pass
+    def isatty(self):
+        for s in self._streams:
+            try:
+                if s.isatty():
+                    return True
+            except Exception:
+                pass
+        return False
+
+def _close_run_log():
+    global _run_log_fh
+    try:
+        if _run_log_fh:
+            _run_log_fh.flush(); _run_log_fh.close()
+    except Exception:
+        pass
+    _run_log_fh = None
+
+def _init_run_log():
+    """Open the per-run log (overwrite) and mirror stdout/stderr into it.
+    Returns the log path, or None if it could not be opened. Must be called
+    only in the normal interactive run -- never in engine mode, which would
+    truncate the log from each derivation subprocess."""
+    global _run_log_fh, _run_log_lock
+    import threading, datetime, atexit, builtins
+    try:
+        _run_log_fh = open(_RUN_LOG_PATH, 'w', encoding='utf-8', errors='replace')
+    except Exception as e:
+        try:
+            sys.stderr.write("[!] could not open log %s: %s\n" % (_RUN_LOG_PATH, e))
+        except Exception:
+            pass
+        _run_log_fh = None
+        return None
+    _run_log_lock = threading.Lock()
+    try:
+        _run_log_fh.write(
+            "=== EQOA Frontiers ISO Patch -- run log ===\n"
+            "started : %s\n"
+            "argv    : %s\n"
+            "frozen  : %s\n"
+            "python  : %s\n"
+            "===========================================\n"
+            % (datetime.datetime.now().isoformat(timespec='seconds'),
+               ' '.join(sys.argv), _is_frozen(), sys.version.split()[0]))
+        _run_log_fh.flush()
+    except Exception:
+        pass
+    # Mirror all console output into the log.
+    sys.stdout = _Tee(sys.__stdout__, _run_log_fh)
+    sys.stderr = _Tee(sys.__stderr__, _run_log_fh)
+    # Also record what the user types at each prompt (the prompt itself is
+    # already mirrored via the stdout tee; append the typed reply after it).
+    _orig_input = builtins.input
+    def _logged_input(prompt=''):
+        if prompt:
+            sys.stdout.write(prompt); sys.stdout.flush()
+        resp = _orig_input('')
+        try:
+            if _run_log_fh:
+                _run_log_fh.write(resp + "\n"); _run_log_fh.flush()
+        except Exception:
+            pass
+        return resp
+    builtins.input = _logged_input
+    atexit.register(_close_run_log)
+    return _RUN_LOG_PATH
+
+def _log_block(title, text):
+    """Append a (possibly multi-line) block to the log file only, atomically.
+    Safe to call from worker threads."""
+    if not _run_log_fh:
+        return
+    lock = _run_log_lock
+    try:
+        if lock: lock.acquire()
+        try:
+            _run_log_fh.write("\n----- %s -----\n" % title)
+            if text:
+                _run_log_fh.write(text if text.endswith("\n") else text + "\n")
+            _run_log_fh.flush()
+        finally:
+            if lock: lock.release()
+    except Exception:
+        pass
+
 # Calibration: proxy(3M) ~ 0.512 s on the reference machine, where one module
 # takes ~108 s single-threaded. ETA scales linearly with the proxy time.
 _CALIB_PROXY_REF      = 0.512
@@ -1008,12 +1121,17 @@ def _derive_one(job):
     else:
         cmd = [sys.executable, '-I', _BYOK_ENGINE]
     try:
-        subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=7200)
+        cp = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=7200)
+        _log_block("engine %s (rc=%s)" % (module, cp.returncode),
+                   "CMD: %s\nSTDOUT:\n%s\nSTDERR:\n%s"
+                   % (' '.join(cmd), cp.stdout or '', cp.stderr or ''))
         if os.path.exists(outp):
             with open(outp) as fh:
                 return module, json.load(fh)
-    except Exception:
-        pass
+        _log_block("engine %s" % module,
+                   "no keyset file produced (%s) -- see STDOUT/STDERR above" % outp)
+    except Exception as e:
+        _log_block("engine %s EXCEPTION" % module, repr(e))
     return module, None
 
 def _derive_keysets(util_bytes, enc_map, progress=True):
@@ -1803,6 +1921,9 @@ if __name__ == '__main__':
         finally:
             sys.exit(0)
 
+    # Normal interactive run: start the per-run log (overwrites the previous one).
+    _init_run_log()
+
     rc = 1
     try:
         # Backward-compatible quick path: a single file dragged onto the tool.
@@ -1833,5 +1954,10 @@ if __name__ == '__main__':
         traceback.print_exc()
         rc = 1
     finally:
+        if _run_log_fh:
+            try:
+                print("\n[i] Full run log written to: %s" % _RUN_LOG_PATH)
+            except Exception:
+                pass
         _wait_for_keypress()
     sys.exit(rc)
